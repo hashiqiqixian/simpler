@@ -514,7 +514,7 @@ struct PTO2FaninPool {
         tail = 1;
         high_water = 0;
         reclaim_task_cursor = 0;
-        base[0].slot_state = nullptr;
+        base[0].slot_state = PTO2TaggedSlotPtr{};
         error_code_ptr = in_error_code_ptr;
     }
 
@@ -523,7 +523,7 @@ struct PTO2FaninPool {
         tail = 1;
         high_water = 0;
         reclaim_task_cursor = 0;
-        base[0].slot_state = nullptr;
+        base[0].slot_state = PTO2TaggedSlotPtr{};
         error_code_ptr = in_error_code_ptr;
     }
 
@@ -570,11 +570,14 @@ struct PTO2FaninPool {
 };
 
 template <typename Fn>
-using PTO2FaninCallbackResult = std::invoke_result_t<Fn &, PTO2TaskSlotState *>;
+using PTO2FaninCallbackResult = std::invoke_result_t<Fn &, PTO2TaskSlotState *, PTO2DepFlags>;
 
 template <typename Fn>
 using PTO2FaninForEachReturn = std::conditional_t<std::is_same_v<PTO2FaninCallbackResult<Fn>, void>, void, bool>;
 
+// Walks fanin storage, invoking fn(slot_state, dep_flags) per edge. Stored
+// PTO2TaggedSlotPtr values are untagged here, so callbacks always see a
+// dereferenceable slot_state.
 template <typename InlineSlots, typename Fn>
 inline PTO2FaninForEachReturn<Fn> for_each_fanin_storage(
     InlineSlots &&inline_slot_states, int32_t fanin_count, int32_t spill_start, PTO2FaninPool &spill_pool, Fn &&fn
@@ -588,7 +591,7 @@ inline PTO2FaninForEachReturn<Fn> for_each_fanin_storage(
     if constexpr (std::is_void_v<FaninCallbackResult>) {
         int32_t inline_count = std::min(fanin_count, PTO2_FANIN_INLINE_CAP);
         for (int32_t i = 0; i < inline_count; i++) {
-            fn(inline_slot_states[i]);
+            fn(inline_slot_states[i].slot(), inline_slot_states[i].flags());
         }
 
         int32_t spill_count = fanin_count - inline_count;
@@ -600,18 +603,18 @@ inline PTO2FaninForEachReturn<Fn> for_each_fanin_storage(
         int32_t first_count = std::min(spill_count, spill_pool.capacity - start_idx);
         PTO2FaninSpillEntry *first = spill_pool.base + start_idx;
         for (int32_t i = 0; i < first_count; i++) {
-            fn(first[i].slot_state);
+            fn(first[i].slot_state.slot(), first[i].slot_state.flags());
         }
 
         int32_t second_count = spill_count - first_count;
         for (int32_t i = 0; i < second_count; i++) {
-            fn(spill_pool.base[i].slot_state);
+            fn(spill_pool.base[i].slot_state.slot(), spill_pool.base[i].slot_state.flags());
         }
         return;
     } else {
         int32_t inline_count = std::min(fanin_count, PTO2_FANIN_INLINE_CAP);
         for (int32_t i = 0; i < inline_count; i++) {
-            if (!fn(inline_slot_states[i])) {
+            if (!fn(inline_slot_states[i].slot(), inline_slot_states[i].flags())) {
                 return false;
             }
         }
@@ -625,14 +628,14 @@ inline PTO2FaninForEachReturn<Fn> for_each_fanin_storage(
         int32_t first_count = std::min(spill_count, spill_pool.capacity - start_idx);
         PTO2FaninSpillEntry *first = spill_pool.base + start_idx;
         for (int32_t i = 0; i < first_count; i++) {
-            if (!fn(first[i].slot_state)) {
+            if (!fn(first[i].slot_state.slot(), first[i].slot_state.flags())) {
                 return false;
             }
         }
 
         int32_t second_count = spill_count - first_count;
         for (int32_t i = 0; i < second_count; i++) {
-            if (!fn(spill_pool.base[i].slot_state)) {
+            if (!fn(spill_pool.base[i].slot_state.slot(), spill_pool.base[i].slot_state.flags())) {
                 return false;
             }
         }
@@ -688,7 +691,7 @@ struct PTO2DepListPool {
         last_reclaimed = 0;
 
         // Initialize entry 0 as NULL marker
-        base[0].slot_state = nullptr;
+        base[0].slot_state = PTO2TaggedSlotPtr{};
         base[0].next = nullptr;
 
         error_code_ptr = in_error_code_ptr;
@@ -699,7 +702,7 @@ struct PTO2DepListPool {
         tail = 1;
         high_water = 0;
         last_reclaimed = 0;
-        base[0].slot_state = nullptr;
+        base[0].slot_state = PTO2TaggedSlotPtr{};
         base[0].next = nullptr;
         error_code_ptr = in_error_code_ptr;
     }
@@ -780,10 +783,10 @@ struct PTO2DepListPool {
      * @param task_slot     Task slot to prepend
      * @return New head offset
      */
-    PTO2DepListEntry *prepend(PTO2DepListEntry *cur, PTO2TaskSlotState *slot_state) {
+    PTO2DepListEntry *prepend(PTO2DepListEntry *cur, PTO2TaskSlotState *slot_state, PTO2DepFlags dep_flags) {
         PTO2DepListEntry *new_entry = alloc();
         if (!new_entry) return nullptr;
-        new_entry->slot_state = slot_state;
+        new_entry->slot_state = PTO2TaggedSlotPtr::make(slot_state, dep_flags);
         new_entry->next = cur;
         return new_entry;
     }

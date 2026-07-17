@@ -240,34 +240,76 @@ struct PTO2FaninBuilder {
         seen_epoch(seen_epoch),
         spill_pool(spill_pool) {}
     int32_t count{0};
+    int32_t wait_count{0};  // Edges with PTO2_DEP_WAIT (kept in sync by set_flags)
     int32_t spill_start{0};
     PTO2OrchestratorState *orch{nullptr};
     uint32_t seen_epoch{0};
     PTO2FaninPool &spill_pool;
-    PTO2TaskSlotState *inline_slots[PTO2_FANIN_INLINE_CAP];
+    // Producer slot pointers tagged with the edge's current PTO2DepFlags.
+    // Entries at index >= PTO2_FANIN_INLINE_CAP live in the spill pool.
+    PTO2TaggedSlotPtr inline_slots[PTO2_FANIN_INLINE_CAP];
 
     template <typename Fn>
     PTO2FaninForEachReturn<Fn> for_each(Fn &&fn) const {
         return for_each_fanin_storage(inline_slots, count, spill_start, spill_pool, static_cast<Fn &&>(fn));
     }
 
-    bool mark_seen(uint8_t prod_ring, int32_t prod_slot) {
+    // Returns the builder edge index of the producer's first claim in this
+    // submission, or -1 if not seen yet (and records new_index for it).
+    int32_t seen_index(uint8_t prod_ring, int32_t prod_slot, int32_t new_index) {
         if (prod_ring >= PTO2_MAX_RING_DEPTH || prod_slot < 0) {
-            return false;
+            return -1;
         }
-        uint32_t *seen = orch->fanin_seen_epoch[prod_ring];
-        uint32_t slot = static_cast<uint32_t>(prod_slot);
-        if (seen[slot] == seen_epoch) {
-            return true;
+        uint64_t *seen = orch->fanin_seen_epoch[prod_ring];
+        uint64_t v = seen[prod_slot];
+        if (static_cast<uint32_t>(v >> 32) == seen_epoch) {
+            return static_cast<int32_t>(v & 0xFFFFFFFFu);
         }
-        seen[slot] = seen_epoch;
-        return false;
+        seen[prod_slot] = (static_cast<uint64_t>(seen_epoch) << 32) | static_cast<uint32_t>(new_index);
+        return -1;
     }
+
+    PTO2DepFlags edge_flags(int32_t index) const {
+        if (index < PTO2_FANIN_INLINE_CAP) {
+            return inline_slots[index].flags();
+        }
+        int32_t pool_idx = (spill_start + index - PTO2_FANIN_INLINE_CAP) % spill_pool.capacity;
+        return spill_pool.base[pool_idx].slot_state.flags();
+    }
+
+    PTO2TaskSlotState *edge_slot(int32_t index) const {
+        if (index < PTO2_FANIN_INLINE_CAP) {
+            return inline_slots[index].slot();
+        }
+        int32_t pool_idx = (spill_start + index - PTO2_FANIN_INLINE_CAP) % spill_pool.capacity;
+        return spill_pool.base[pool_idx].slot_state.slot();
+    }
+
+    void set_flags(int32_t index, PTO2DepFlags flags) {
+        wait_count += ((flags & PTO2_DEP_WAIT) != 0) - ((edge_flags(index) & PTO2_DEP_WAIT) != 0);
+        if (index < PTO2_FANIN_INLINE_CAP) {
+            inline_slots[index] = PTO2TaggedSlotPtr::make(edge_slot(index), flags);
+            return;
+        }
+        int32_t pool_idx = (spill_start + index - PTO2_FANIN_INLINE_CAP) % spill_pool.capacity;
+        spill_pool.base[pool_idx].slot_state = PTO2TaggedSlotPtr::make(edge_slot(index), flags);
+    }
+
+    // OR additional flags into an existing edge (duplicate discovery of the
+    // same producer from another source — the strongest semantics win).
+    void merge_flags(int32_t index, PTO2DepFlags flags) {
+        set_flags(index, static_cast<PTO2DepFlags>(edge_flags(index) | flags));
+    }
+
+    // Transitive reduction: another WAIT path already orders this producer
+    // before the consumer, so the direct edge keeps only its lifetime
+    // reference.
+    void clear_wait(int32_t index) { set_flags(index, static_cast<PTO2DepFlags>(edge_flags(index) & ~PTO2_DEP_WAIT)); }
 };
 
 static bool append_fanin_or_fail(
     PTO2OrchestratorState *orch, uint8_t prod_ring, int32_t prod_slot, PTO2TaskSlotState *prod_state,
-    PTO2TaskId producer_task_id, PTO2FaninBuilder *fanin_builder, uint8_t ring_id
+    PTO2TaskId producer_task_id, PTO2FaninBuilder *fanin_builder, uint8_t ring_id, PTO2DepFlags dep_flags
 ) {
     // Decide-and-claim under the producer's fanout_lock. Two conditions make this
     // resolved slot a non-dependency, and both must be checked together with the
@@ -283,24 +325,28 @@ static bool append_fanin_or_fail(
     // the fanin slot, so on_task_release still release_producer()'s it) that
     // desyncs the slot's refcount (rc != fc) and wedges in-order reclaim. Claiming a live
     // producer under the lock pins it: fanout_count now counts us, so it cannot
-    // reach CONSUMED (rc == fc) until we release it in on_task_release, keeping the
-    // slot's generation stable until then. check_and_handle_consumed flips
+    // reach CONSUMED (rc == fc) until we release it (after wiring for WAIT-only
+    // edges, or in on_task_release for RETAIN edges), keeping the slot's
+    // generation stable until then. check_and_handle_consumed flips
     // COMPLETED->CONSUMED under the same lock, so the check and the ++ are atomic
     // against the consume. fanout_count is lock-protected per the
     // PTO2TaskSlotState contract.
     //
-    // Dedup (mark_seen) happens HERE, gated on a live producer — NOT before the
-    // gone check. mark_seen keys only on (ring, slot); a stale owner that resolves
+    // Dedup (seen_index) happens HERE, gated on a live producer — NOT before the
+    // gone check. It keys only on (ring, slot); a stale owner that resolves
     // to a reused slot must not record it as seen, or a later dependency on the
-    // live generation in the same submission would hit mark_seen and be skipped
+    // live generation in the same submission would hit the dedup and be skipped
     // without claiming it (dropped edge). Marking only when !gone keeps the dedup
     // keyed to the live producer, and doing it before the ++ still suppresses a
-    // double-count for a producer named twice in one submission.
+    // double-count for a producer named twice in one submission. A duplicate
+    // discovery merges its dep_flags into the first claim's edge (OR — the
+    // strongest semantics win) rather than first-wins dropping them.
     prod_state->lock_fanout();
     PTO2TaskState pstate = prod_state->task_state.load(std::memory_order_acquire);
     bool gone = prod_state->task == nullptr || prod_state->task->task_id.local() != producer_task_id.local() ||
                 pstate == PTO2_TASK_CONSUMED;
-    bool claim = !gone && !fanin_builder->mark_seen(prod_ring, prod_slot);
+    int32_t dup_index = gone ? -1 : fanin_builder->seen_index(prod_ring, prod_slot, fanin_builder->count);
+    bool claim = !gone && dup_index < 0;
     int32_t fanout_now = -1;
     if (claim) {
         // Low bits hold the consumer count; bit31 is the scope ref. The consumer
@@ -328,14 +374,18 @@ static bool append_fanin_or_fail(
             static_cast<unsigned>(producer_task_id.ring()), producer_task_id.local(), PTO2_DEP_DEGREE_WARN_THRESHOLD
         );
     }
-    // gone (stale/consumed) or an already-seen duplicate live producer: no new
-    // fanin edge either way.
+    if (dup_index >= 0) {
+        fanin_builder->merge_flags(dup_index, dep_flags);
+        return true;
+    }
+    // gone (stale/consumed): no new fanin edge.
     if (!claim) {
         return true;
     }
 
     if (fanin_builder->count < PTO2_FANIN_INLINE_CAP) {
-        fanin_builder->inline_slots[fanin_builder->count++] = prod_state;
+        fanin_builder->inline_slots[fanin_builder->count++] = PTO2TaggedSlotPtr::make(prod_state, dep_flags);
+        fanin_builder->wait_count += (dep_flags & PTO2_DEP_WAIT) != 0;
         return true;
     }
 
@@ -353,21 +403,28 @@ static bool append_fanin_or_fail(
     if (fanin_builder->count == PTO2_FANIN_INLINE_CAP) {
         fanin_builder->spill_start = spill_idx;
     }
-    entry->slot_state = prod_state;
+    entry->slot_state = PTO2TaggedSlotPtr::make(prod_state, dep_flags);
     fanin_builder->count++;
+    fanin_builder->wait_count += (dep_flags & PTO2_DEP_WAIT) != 0;
     return true;
 }
 
 static bool all_claimed_fanin_completed(const PTO2FaninBuilder &fanin_builder) {
-    if (fanin_builder.count == 0) return true;
-    return fanin_builder.for_each([](PTO2TaskSlotState *producer) -> bool {
+    return fanin_builder.for_each([](PTO2TaskSlotState *producer, PTO2DepFlags flags) -> bool {
+        // RETAIN-only edges carry no ordering; the consumer's readiness does
+        // not wait for such a producer.
+        if ((flags & PTO2_DEP_WAIT) == 0) {
+            return true;
+        }
         return producer != nullptr && producer->task_state.load(std::memory_order_acquire) >= PTO2_TASK_COMPLETED;
     });
 }
 
 static bool all_claimed_fanin_allow_early_resolve(const PTO2FaninBuilder &fanin_builder) {
-    if (fanin_builder.count == 0) return true;
-    return fanin_builder.for_each([](PTO2TaskSlotState *producer) -> bool {
+    return fanin_builder.for_each([](PTO2TaskSlotState *producer, PTO2DepFlags flags) -> bool {
+        if ((flags & PTO2_DEP_WAIT) == 0) {
+            return true;
+        }
         return producer != nullptr && producer->allow_early_resolve;
     });
 }
@@ -387,11 +444,17 @@ void PTO2OrchestratorState::wire_fanin_task(PTO2TaskSlotState &slot_state, int32
     PTO2SchedulerState *sched = scheduler;
     auto &rss = sched->ring_sched_states[slot_state.ring_id];
     PTO2TaskPayload *payload = slot_state.payload;
+    // wfanin counts WAIT edges only; RETAIN-only edges sit in fanin storage
+    // but carry no ordering, so they neither wire a fanout node nor count
+    // toward readiness.
     slot_state.fanin_count = wfanin + 1;
 
     int32_t early_finished = 0;
     bool early_disqualified = false;
-    for_each_fanin_slot_state(*payload, [&](PTO2TaskSlotState *producer) {
+    for_each_fanin_slot_state(*payload, [&](PTO2TaskSlotState *producer, PTO2DepFlags flags) {
+        if ((flags & PTO2_DEP_WAIT) == 0) {
+            return;
+        }
         producer->lock_fanout();
         int32_t pstate = producer->task_state.load(std::memory_order_acquire);
         if (!early_disqualified && !producer->allow_early_resolve) {
@@ -400,14 +463,23 @@ void PTO2OrchestratorState::wire_fanin_task(PTO2TaskSlotState &slot_state, int32
         if (pstate >= PTO2_TASK_COMPLETED) {
             early_finished++;
         } else {
-            producer->fanout_head = rss.dep_pool.prepend(producer->fanout_head, &slot_state);
+            producer->fanout_head = rss.dep_pool.prepend(producer->fanout_head, &slot_state, flags);
         }
         producer->unlock_fanout();
+        if (flags == PTO2_DEP_WAIT && pstate >= PTO2_TASK_COMPLETED) {
+            // WAIT-only edge on an already-completed producer: no fanout node
+            // exists to carry the completion-walk pin release, so the pin is
+            // released here. Live producers instead release it on the
+            // scheduler thread in the completion fanout walk (the entry
+            // carries the flags), keeping per-edge atomics off the
+            // orchestrator.
+            sched->release_producer(*producer);
+        }
     });
 
     // Pre-completed producers will not dispatch again. Seed dispatch_fanin only
-    // when every producer is codegen-flagged; one unflagged producer makes the
-    // direct-only early-dispatch candidate count unreachable by design.
+    // when every WAIT producer is codegen-flagged; one unflagged producer makes
+    // the direct-only early-dispatch candidate count unreachable by design.
     if (!early_disqualified && early_finished != 0) {
         payload->dispatch_fanin.fetch_add(early_finished, std::memory_order_acq_rel);
     }
@@ -437,6 +509,81 @@ static bool orch_wire_live_fanin_task(PTO2OrchestratorState *orch, PTO2TaskSlotS
 
     orch->wire_fanin_task(slot_state, wfanin);
     return true;
+}
+
+// Depth-1 transitive reduction over the WAIT subgraph (issue #1375). For a
+// candidate edge A->C (WAIT|RETAIN) and a sibling producer B of C (WAIT), if
+// B's own stored fanin contains A on a WAIT edge, the path A->B->C already
+// orders A before C: the direct edge's WAIT is redundant and is cleared,
+// leaving a RETAIN-only edge (A's packed output must still outlive C).
+//
+// Soundness: B is pinned by C's submit claim, so B's payload bytes are stable.
+// Scanned entries are pointer-compared only, never dereferenced, and the
+// A.local < B.local guard (same ring) excludes slot-reuse aliasing: a slot
+// holding the still-pinned A has held A continuously since A's submit, which
+// precedes B's submit, so B's fanin entry for that slot really means A.
+// Manual scopes are excluded by the caller (no provenance, stay conservative).
+//
+// Cost shape: each sibling's fanin is walked at most once (its WAIT producers
+// collected into a stack set), so the pass is O(sum(F_B) + candidates*siblings)
+// rather than O(candidates*siblings*F_B). A sibling whose fanin exceeds the
+// set cap is skipped conservatively.
+static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilder *fanin_builder) {
+    constexpr int32_t PRED_SET_CAP = 128;
+    int32_t n = fanin_builder->count;
+    if (n < 2) {
+        return;
+    }
+    int32_t candidates_left = 0;
+    for (int32_t a = 0; a < n; a++) {
+        candidates_left += fanin_builder->edge_flags(a) == PTO2_DEP_WAIT_RETAIN;
+    }
+    if (candidates_left == 0) {
+        return;
+    }
+    PTO2TaskSlotState *b_preds[PRED_SET_CAP];
+    for (int32_t b = 0; b < n && candidates_left > 0; b++) {
+        if ((fanin_builder->edge_flags(b) & PTO2_DEP_WAIT) == 0) {
+            continue;
+        }
+        PTO2TaskSlotState *b_slot = fanin_builder->edge_slot(b);
+        PTO2TaskId b_id = b_slot->task->task_id;
+        int32_t pred_count = 0;
+        bool overflow = false;
+        for_each_fanin_slot_state(*b_slot->payload, [&](PTO2TaskSlotState *gp, PTO2DepFlags gp_flags) {
+            if ((gp_flags & PTO2_DEP_WAIT) == 0) {
+                return;
+            }
+            if (pred_count < PRED_SET_CAP) {
+                b_preds[pred_count++] = gp;
+            } else {
+                overflow = true;
+            }
+        });
+        if (overflow || pred_count == 0) {
+            continue;
+        }
+        for (int32_t a = 0; a < n; a++) {
+            if (a == b || fanin_builder->edge_flags(a) != PTO2_DEP_WAIT_RETAIN) {
+                continue;
+            }
+            PTO2TaskSlotState *a_slot = fanin_builder->edge_slot(a);
+            PTO2TaskId a_id = a_slot->task->task_id;
+            if (a_id.ring() != b_id.ring() || a_id.local() >= b_id.local()) {
+                continue;
+            }
+            for (int32_t i = 0; i < pred_count; i++) {
+                if (b_preds[i] == a_slot) {
+                    fanin_builder->clear_wait(a);
+                    candidates_left--;
+#if SIMPLER_DFX
+                    orch->reduced_wait_edges++;
+#endif
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static void scope_tasks_push(PTO2OrchestratorState *orch, PTO2TaskSlotState *task_slot_state);
@@ -875,8 +1022,11 @@ static TaskOutputTensors submit_task_common(
         }
         int32_t dep_slot = dep_ring.get_slot_by_task_id(dep_local_task_id);
         PTO2TaskSlotState *producer_slot_state = &dep_ring.get_slot_state_by_slot(dep_slot);
+        // Explicit deps are conservative WAIT|RETAIN: the caller may rely on
+        // either ordering or producer-output lifetime.
         if (!append_fanin_or_fail(
-                orch, dep_ring_id, dep_slot, producer_slot_state, dep_task_id, &fanin_builder, ring_id
+                orch, dep_ring_id, dep_slot, producer_slot_state, dep_task_id, &fanin_builder, ring_id,
+                PTO2_DEP_WAIT_RETAIN
             )) {
             return result;
         }
@@ -888,12 +1038,14 @@ static TaskOutputTensors submit_task_common(
         args.explicit_deps_data(),
     };
 
-    auto runtime_emit = [&](PTO2TaskId producer_task_id) -> bool {
+    auto runtime_emit = [&](PTO2TaskId producer_task_id, PTO2DepFlags dep_flags) -> bool {
         uint8_t prod_ring = producer_task_id.ring();
         PTO2SharedMemoryRingHeader &producer_ring = orch->sm_header->rings[prod_ring];
         int32_t prod_slot = producer_ring.get_slot_by_task_id(static_cast<int32_t>(producer_task_id.local()));
         PTO2TaskSlotState *prod_state = &producer_ring.get_slot_state_by_slot(prod_slot);
-        return append_fanin_or_fail(orch, prod_ring, prod_slot, prod_state, producer_task_id, &fanin_builder, ring_id);
+        return append_fanin_or_fail(
+            orch, prod_ring, prod_slot, prod_state, producer_task_id, &fanin_builder, ring_id, dep_flags
+        );
     };
 
     if (!compute_task_fanin(dep_inputs, orch->tensor_map, orch->in_manual_scope(), runtime_emit)) {
@@ -914,6 +1066,14 @@ static TaskOutputTensors submit_task_common(
     register_task_outputs(dep_inputs, task_id, orch->tensor_map, orch->in_manual_scope());
 
     CYCLE_COUNT_LAP(g_orch_insert_cycle);
+
+    // Transitive reduction over the WAIT subgraph, after flags are finalized
+    // and before they are copied into the payload. Manual scopes stay
+    // conservative (explicit deps may protect runtime-created outputs without
+    // creator provenance).
+    if (!orch->in_manual_scope()) {
+        reduce_transitive_waits(orch, &fanin_builder);
+    }
 
     // === STEP 5: Batch-write to GM (single cache line burst) ===
     // Deferred from allocation phase to avoid scattered GM writes that get
@@ -991,25 +1151,35 @@ static TaskOutputTensors submit_task_common(
     CYCLE_COUNT_LAP(g_orch_args_cycle);
 
     // === STEP 6: wire on the orchestrator side and publish readiness ===
-    // Zero-fanin tasks and tasks whose claimed producers are already completed
-    // do not need fanout links or dep_pool entries. Tasks with live producers
-    // allocate fanout links here before any scheduler thread can dispatch them.
-    if (fanin_builder.count == 0) {
+    // Readiness counts WAIT edges only. Tasks with no WAIT edges and tasks
+    // whose WAIT producers are all completed do not need fanout links or
+    // dep_pool entries. Tasks with live WAIT producers allocate fanout links
+    // here before any scheduler thread can dispatch them.
+    int32_t wait_count = fanin_builder.wait_count;
+    if (wait_count == 0) {
         cur_slot_state.fanin_count = 1;
         cur_slot_state.fanin_refcount.store(1, std::memory_order_release);
         orch->mark_dep_pool_position(cur_slot_state);
         sched->push_ready_routed(&cur_slot_state);
     } else if (all_claimed_fanin_completed(fanin_builder)) {
-        int32_t ready_seed = fanin_builder.count + 1;
+        int32_t ready_seed = wait_count + 1;
         cur_slot_state.fanin_count = ready_seed;
         if (all_claimed_fanin_allow_early_resolve(fanin_builder)) {
-            payload.dispatch_fanin.store(fanin_builder.count, std::memory_order_release);
+            payload.dispatch_fanin.store(wait_count, std::memory_order_release);
         }
         cur_slot_state.fanin_refcount.store(ready_seed, std::memory_order_release);
+        // No wiring happens on this path, so WAIT-only pins (which normally
+        // end at wiring) are released here; RETAIN edges keep theirs until
+        // this consumer's on_task_release.
+        fanin_builder.for_each([&](PTO2TaskSlotState *producer, PTO2DepFlags flags) {
+            if (flags == PTO2_DEP_WAIT) {
+                sched->release_producer(*producer);
+            }
+        });
         orch->mark_dep_pool_position(cur_slot_state);
         sched->push_ready_routed(&cur_slot_state);
     } else {
-        if (!orch_wire_live_fanin_task(orch, cur_slot_state, fanin_builder.count)) {
+        if (!orch_wire_live_fanin_task(orch, cur_slot_state, wait_count)) {
             return result;
         }
     }
