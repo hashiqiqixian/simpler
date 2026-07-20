@@ -265,24 +265,34 @@ benchmark cases within noise. The reduction does fire on this graph:
 creator-fanout pattern) — the sched side just does not get faster
 enough to offset the orch-side scan cost.
 
-Line-level decomposition of the Orch delta (+~140us on ~2.9ms,
-from `SIMPLER_ORCH_PROFILING` laps + temporary sub-phase counters):
+Line-level decomposition of the Orch delta (+~140us on ~2.9ms, from
+`SIMPLER_ORCH_PROFILING` laps + temporary sub-phase counters). All
+values are HEAD-minus-base deltas; line numbers refer to
+`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/`:
 
-- param_copy, reduce cache fill loop (~28us): per-edge
-  `edge_slot()`/`edge_flags()` + `task->task_id.raw` (SM descriptor
-  read).
-- param_copy, reduce pred-set walk (~20us): 1024 sibling-fanin walks
-  (1 entry each).
-- param_copy, reduce has_earlier + membership scan loops
-  (~90 -> ~60us): flags now stack-cached (139 -> 111us incl. walk).
-- lookup+dep (~15-40us), `append_fanin_or_fail`: seen_index uint64
-  RMW, tagged store + `wait_count` increments, `merge_flags` on dedup
-  hits.
-- fanin+ready (~25us), STEP 6 + `wire_fanin_task`: per-edge flag
-  branches, WAIT-only pin releases (completed producers in wire + the
-  all-completed fast path).
-- alloc (~0, fixed): `PTO2TaggedSlotPtr` — was +100us per-submit 512B
-  array zero-init, removed via trivial default ctor.
+- **+~28us** — param_copy, reduce cache fill
+  `pto_orchestrator.cpp:560-566` (called from `:1109`): per-edge
+  `edge_slot()`/`edge_flags()` + `edge_slots[i]->task->task_id.raw`
+  (SM descriptor read) filling the stack caches.
+- **+~20us** — param_copy, reduce pred-set walk
+  `pto_orchestrator.cpp:590-599`: 1024 sibling-fanin walks via
+  `for_each_fanin_slot_state(*edge_slots[b]->payload, ...)` (1 entry
+  each).
+- **+~90 -> ~60us** — param_copy, reduce scan loops
+  `pto_orchestrator.cpp:579-588` (has_earlier) and `:603-617`
+  (membership): O(n·candidates) register scans; flags stack-cached at
+  `:557-566` (139 -> 111us incl. walk).
+- **+~15-40us** — lookup+dep, `append_fanin_or_fail`:
+  `seen_index` uint64 RMW `pto_orchestrator.cpp:262-269`, tagged
+  store + `wait_count +=` `:386-388` (inline) and `:405-408` (spill),
+  `merge_flags` on dedup hit `:378`.
+- **+~25us** — fanin+ready: `all_claimed_*` flag checks
+  `pto_orchestrator.cpp:412-433`, wire flag branch + WAIT-only
+  completed-producer release `:469-477`, all-completed fast-path
+  WAIT-only release walk `:1208-1212`.
+- **+0 (was +100us, fixed)** — alloc: `PTO2TaggedSlotPtr`
+  `pto_runtime2_types.h:211,214` — per-submit 512B array zero-init,
+  removed via trivial default ctor.
 
 Options (undecided): keep as-is, cap the reduction attempt (fanin
 degree / per-sibling walk budget), gate it behind an opt-in flag, or
