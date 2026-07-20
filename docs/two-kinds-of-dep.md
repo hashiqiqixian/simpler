@@ -258,30 +258,27 @@ phase 1 adds a DFX-gated reduction counter for validation.
 
 ## 7. Open perf question (batch_paged_attention)
 
-Benchmark vs merge-base (same device, back-to-back, `-n 20`):
-`batch_paged_attention (Case1)` shows a reproducible Eff delta of
-+3.7% (Orch +5.2%); all other benchmark cases are within noise.
+Benchmark vs merge-base (same device, ABAB-interleaved, `-n 20`):
+`batch_paged_attention (Case1)` Eff +3.5% / Orch +4.8%; all other
+benchmark cases within noise. The reduction does fire on this graph:
+1024 edges/op downgraded to RETAIN-only (25% of tasks, chained
+creator-fanout pattern) — the sched side just does not get faster
+enough to offset the orch-side scan cost.
 
-Orchestrator profiling laps (`SIMPLER_ORCH_PROFILING=1`, 4112 tasks,
-base vs HEAD) localize the cost:
+Line-level decomposition of the Orch delta (+~140us on ~2.9ms,
+from `SIMPLER_ORCH_PROFILING` laps + temporary sub-phase counters):
 
-| lap | base (us) | HEAD (us) | cause |
-| --- | --: | --: | --- |
-| task+heap_alloc | ~450 | ~450 | was +100 before a fix: the builder's |
-| | | | 64-entry `PTO2TaggedSlotPtr` array was zero-initialized per submit |
-| | | | (NSDMI); fixed by making default construction trivial |
-| lookup+dep | ~750 | ~770 | per-edge tag/seen-index plumbing (~+10-20) |
-| param_copy | ~475 | ~567 | reduction's per-sibling fanin walks |
-| | | | (DRAM reads of each candidate's producers' payloads) — |
-| | | | confirmed by a reduction-disabled A/B (~472) |
-| fanin+ready | ~290 | ~315 | early-release + reduction semantic work |
+| lap / site | delta | where | what |
+| --- | --: | --- | --- |
+| param_copy: cache fill | ~28us | `pto_orchestrator.cpp` reduce cache loop | per-edge `edge_slot()`/`edge_flags()` + `task->task_id.raw` (SM descriptor read) |
+| param_copy: pred walk | ~20us | reduce pred-set walk | 1024 sibling-fanin walks (1 entry each) |
+| param_copy: scan loops | ~90->60us | reduce has_earlier + membership loops | O(n·candidates) register scans; flags now stack-cached (139->111us incl. walk) |
+| lookup+dep | ~15-40us | `append_fanin_or_fail` | seen_index uint64 RMW, tagged store + `wait_count` increments, `merge_flags` on dedup hits |
+| fanin+ready | ~25us | STEP 6 + `wire_fanin_task` | per-edge flag branches, WAIT-only pin releases (completed producers in wire + the all-completed fast path) |
+| alloc | ~0 (fixed) | `PTO2TaggedSlotPtr` | was +100us: per-submit 512B array zero-init, removed via trivial default ctor |
 
-Crucially, the sched side does not get faster on this graph
-(Sched base 3605us -> HEAD 3740us), so on batch_paged_attention the
-depth-1 reduction pays ~100us of orch time without measurable fanout
-savings — the provable indirect paths it targets are rare in this
-shape. Options (undecided): keep as-is, cap the reduction attempt
-(fanin degree / per-sibling walk budget), gate it behind an opt-in
-flag, or defer reduction to a scope-close bitset pass that amortizes
-the walks. Investigation artifacts: `tmp/perf_investigation_20260719/`
+Options (undecided): keep as-is, cap the reduction attempt (fanin
+degree / per-sibling walk budget), gate it behind an opt-in flag, or
+defer reduction to a scope-close bitset pass that amortizes the walks.
+Investigation artifacts: `tmp/perf_investigation_20260719/`
 (device-log profiling blocks, back-to-back benchmark captures).
