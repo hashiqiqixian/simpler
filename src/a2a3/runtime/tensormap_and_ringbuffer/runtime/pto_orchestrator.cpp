@@ -555,18 +555,20 @@ static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilde
     }
     PTO2TaskSlotState *edge_slots[EDGE_CACHE_CAP];
     uint64_t edge_raw[EDGE_CACHE_CAP];
+    PTO2DepFlags edge_flags[EDGE_CACHE_CAP];
     int32_t candidates_left = 0;
     for (int32_t i = 0; i < n; i++) {
         edge_slots[i] = fanin_builder->edge_slot(i);
         edge_raw[i] = edge_slots[i]->task->task_id.raw;
-        candidates_left += fanin_builder->edge_flags(i) == PTO2_DEP_WAIT_RETAIN;
+        edge_flags[i] = fanin_builder->edge_flags(i);
+        candidates_left += edge_flags[i] == PTO2_DEP_WAIT_RETAIN;
     }
     if (candidates_left == 0) {
         return;
     }
     PTO2TaskSlotState *b_preds[PRED_SET_CAP];
     for (int32_t b = 0; b < n && candidates_left > 0; b++) {
-        if ((fanin_builder->edge_flags(b) & PTO2_DEP_WAIT) == 0) {
+        if ((edge_flags[b] & PTO2_DEP_WAIT) == 0) {
             continue;
         }
         uint64_t b_raw = edge_raw[b];
@@ -576,8 +578,8 @@ static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilde
         // was submitted earlier; collect B's WAIT producers only then.
         bool has_earlier_candidate = false;
         for (int32_t a = 0; a < n; a++) {
-            if (a != b && fanin_builder->edge_flags(a) == PTO2_DEP_WAIT_RETAIN &&
-                (edge_raw[a] >> 32) == (b_raw >> 32) && edge_raw[a] < b_raw) {
+            if (a != b && edge_flags[a] == PTO2_DEP_WAIT_RETAIN && (edge_raw[a] >> 32) == (b_raw >> 32) &&
+                edge_raw[a] < b_raw) {
                 has_earlier_candidate = true;
                 break;
             }
@@ -599,13 +601,14 @@ static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilde
             continue;
         }
         for (int32_t a = 0; a < n; a++) {
-            if (a == b || fanin_builder->edge_flags(a) != PTO2_DEP_WAIT_RETAIN ||
-                (edge_raw[a] >> 32) != (b_raw >> 32) || edge_raw[a] >= b_raw) {
+            if (a == b || edge_flags[a] != PTO2_DEP_WAIT_RETAIN || (edge_raw[a] >> 32) != (b_raw >> 32) ||
+                edge_raw[a] >= b_raw) {
                 continue;
             }
             for (int32_t i = 0; i < pred_count; i++) {
                 if (b_preds[i] == edge_slots[a]) {
                     fanin_builder->clear_wait(a);
+                    edge_flags[a] = PTO2_DEP_RETAIN;
                     candidates_left--;
 #if SIMPLER_DFX
                     orch->reduced_wait_edges++;
