@@ -258,14 +258,30 @@ phase 1 adds a DFX-gated reduction counter for validation.
 
 ## 7. Open perf question (batch_paged_attention)
 
-Benchmark vs merge-base (same device, `-n 20`, two repetitions): all
-cases within noise except `batch_paged_attention (Case1)`, which shows
-a reproducible Orch delta (+2~3%, ~+100us on a ~2.9ms orch span).
-Ruled out by A/B: the reduction scan (disabled run measured the same),
-the WAIT-only pin-release location (wire-time vs completion-walk —
-same), `count_with` (now incremental), and per-edge CONSUMED checks
-(skipped when PENDING). The residual suspect is the extra per-edge
-accounting on the submit path itself (tag/merge/branch work per
-tensormap edge; batch_paged is the most orch-bound case). Not yet
-root-caused; a profiling build (`SIMPLER_ORCH_PROFILING` cycle laps) is
-the next instrument if we chase it.
+Benchmark vs merge-base (same device, back-to-back, `-n 20`):
+`batch_paged_attention (Case1)` shows a reproducible Eff delta of
++3.7% (Orch +5.2%); all other benchmark cases are within noise.
+
+Orchestrator profiling laps (`SIMPLER_ORCH_PROFILING=1`, 4112 tasks,
+base vs HEAD) localize the cost:
+
+| lap | base (us) | HEAD (us) | cause |
+| --- | --: | --: | --- |
+| task+heap_alloc | ~450 | ~450 | was +100 before a fix: the builder's |
+| | | | 64-entry `PTO2TaggedSlotPtr` array was zero-initialized per submit |
+| | | | (NSDMI); fixed by making default construction trivial |
+| lookup+dep | ~750 | ~770 | per-edge tag/seen-index plumbing (~+10-20) |
+| param_copy | ~475 | ~567 | reduction's per-sibling fanin walks |
+| | | | (DRAM reads of each candidate's producers' payloads) — |
+| | | | confirmed by a reduction-disabled A/B (~472) |
+| fanin+ready | ~290 | ~315 | early-release + reduction semantic work |
+
+Crucially, the sched side does not get faster on this graph
+(Sched base 3605us -> HEAD 3740us), so on batch_paged_attention the
+depth-1 reduction pays ~100us of orch time without measurable fanout
+savings — the provable indirect paths it targets are rare in this
+shape. Options (undecided): keep as-is, cap the reduction attempt
+(fanin degree / per-sibling walk budget), gate it behind an opt-in
+flag, or defer reduction to a scope-close bitset pass that amortizes
+the walks. Investigation artifacts: `tmp/perf_investigation_20260719/`
+(device-log profiling blocks, back-to-back benchmark captures).

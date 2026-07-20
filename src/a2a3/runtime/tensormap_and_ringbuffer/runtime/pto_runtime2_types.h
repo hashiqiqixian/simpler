@@ -204,9 +204,14 @@ public:
     PTO2DepFlags flags() const { return static_cast<PTO2DepFlags>(raw_ & PTO2_DEP_WAIT_RETAIN); }
 
 private:
-    uintptr_t raw_{0};
+    // Deliberately uninitialized: default construction must stay trivial so
+    // the per-submit PTO2FaninBuilder inline array (64 entries) is not
+    // zero-filled on every task. Value-initialization (PTO2TaggedSlotPtr{})
+    // still yields zero, which is what the pool null-markers rely on.
+    uintptr_t raw_;
 };
 static_assert(sizeof(PTO2TaggedSlotPtr) == sizeof(uintptr_t));
+static_assert(std::is_trivially_default_constructible_v<PTO2TaggedSlotPtr>);
 
 /**
  * Fanin spill entry

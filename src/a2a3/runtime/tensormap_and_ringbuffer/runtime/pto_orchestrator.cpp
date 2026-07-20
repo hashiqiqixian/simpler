@@ -528,15 +528,38 @@ static bool orch_wire_live_fanin_task(PTO2OrchestratorState *orch, PTO2TaskSlotS
 // collected into a stack set), so the pass is O(sum(F_B) + candidates*siblings)
 // rather than O(candidates*siblings*F_B). A sibling whose fanin exceeds the
 // set cap is skipped conservatively.
+// Depth-1 transitive reduction over the WAIT subgraph (issue #1375). For a
+// candidate edge A->C (WAIT|RETAIN) and a sibling producer B of C (WAIT), if
+// B's own stored fanin contains A on a WAIT edge, the path A->B->C already
+// orders A before C: the direct edge's WAIT is redundant and is cleared,
+// leaving a RETAIN-only edge (A's packed output must still outlive C).
+//
+// Soundness: B is pinned by C's submit claim, so B's payload bytes are stable.
+// Scanned entries are pointer-compared only, never dereferenced, and the
+// A.raw < B.raw guard (same ring) excludes slot-reuse aliasing: a slot
+// holding the still-pinned A has held A continuously since A's submit, which
+// precedes B's submit, so B's fanin entry for that slot really means A.
+// Manual scopes are excluded by the caller (no provenance, stay conservative).
+//
+// Cost shape: per-edge (slot, task_id) are fetched once into stack caches
+// (task descriptors live in SM — re-reading them per candidate*sibling pair
+// was the dominant cost), each sibling's fanin is walked at most once, and a
+// sibling is walked only if some same-ring candidate precedes it. Tasks whose
+// fanin degree exceeds the cache cap skip reduction conservatively.
 static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilder *fanin_builder) {
+    constexpr int32_t EDGE_CACHE_CAP = 256;
     constexpr int32_t PRED_SET_CAP = 128;
     int32_t n = fanin_builder->count;
-    if (n < 2) {
+    if (n < 2 || n > EDGE_CACHE_CAP) {
         return;
     }
+    PTO2TaskSlotState *edge_slots[EDGE_CACHE_CAP];
+    uint64_t edge_raw[EDGE_CACHE_CAP];
     int32_t candidates_left = 0;
-    for (int32_t a = 0; a < n; a++) {
-        candidates_left += fanin_builder->edge_flags(a) == PTO2_DEP_WAIT_RETAIN;
+    for (int32_t i = 0; i < n; i++) {
+        edge_slots[i] = fanin_builder->edge_slot(i);
+        edge_raw[i] = edge_slots[i]->task->task_id.raw;
+        candidates_left += fanin_builder->edge_flags(i) == PTO2_DEP_WAIT_RETAIN;
     }
     if (candidates_left == 0) {
         return;
@@ -546,11 +569,23 @@ static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilde
         if ((fanin_builder->edge_flags(b) & PTO2_DEP_WAIT) == 0) {
             continue;
         }
-        PTO2TaskSlotState *b_slot = fanin_builder->edge_slot(b);
-        PTO2TaskId b_id = b_slot->task->task_id;
+        uint64_t b_raw = edge_raw[b];
         int32_t pred_count = 0;
         bool overflow = false;
-        for_each_fanin_slot_state(*b_slot->payload, [&](PTO2TaskSlotState *gp, PTO2DepFlags gp_flags) {
+        // A candidate A can only be B's producer when it shares B's ring and
+        // was submitted earlier; collect B's WAIT producers only then.
+        bool has_earlier_candidate = false;
+        for (int32_t a = 0; a < n; a++) {
+            if (a != b && fanin_builder->edge_flags(a) == PTO2_DEP_WAIT_RETAIN &&
+                (edge_raw[a] >> 32) == (b_raw >> 32) && edge_raw[a] < b_raw) {
+                has_earlier_candidate = true;
+                break;
+            }
+        }
+        if (!has_earlier_candidate) {
+            continue;
+        }
+        for_each_fanin_slot_state(*edge_slots[b]->payload, [&](PTO2TaskSlotState *gp, PTO2DepFlags gp_flags) {
             if ((gp_flags & PTO2_DEP_WAIT) == 0) {
                 return;
             }
@@ -564,16 +599,12 @@ static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilde
             continue;
         }
         for (int32_t a = 0; a < n; a++) {
-            if (a == b || fanin_builder->edge_flags(a) != PTO2_DEP_WAIT_RETAIN) {
-                continue;
-            }
-            PTO2TaskSlotState *a_slot = fanin_builder->edge_slot(a);
-            PTO2TaskId a_id = a_slot->task->task_id;
-            if (a_id.ring() != b_id.ring() || a_id.local() >= b_id.local()) {
+            if (a == b || fanin_builder->edge_flags(a) != PTO2_DEP_WAIT_RETAIN ||
+                (edge_raw[a] >> 32) != (b_raw >> 32) || edge_raw[a] >= b_raw) {
                 continue;
             }
             for (int32_t i = 0; i < pred_count; i++) {
-                if (b_preds[i] == a_slot) {
+                if (b_preds[i] == edge_slots[a]) {
                     fanin_builder->clear_wait(a);
                     candidates_left--;
 #if SIMPLER_DFX
