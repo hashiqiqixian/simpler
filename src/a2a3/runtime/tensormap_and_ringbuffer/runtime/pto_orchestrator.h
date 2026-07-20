@@ -123,8 +123,6 @@ struct PTO2OrchestratorState {
     int64_t tasks_submitted;
     int64_t buffers_allocated;
     int64_t bytes_allocated;
-    // Edges downgraded to RETAIN-only by reduce_transitive_waits.
-    int64_t reduced_wait_edges{0};
 #endif
 
     /**

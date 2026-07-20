@@ -300,11 +300,6 @@ struct PTO2FaninBuilder {
     void merge_flags(int32_t index, PTO2DepFlags flags) {
         set_flags(index, static_cast<PTO2DepFlags>(edge_flags(index) | flags));
     }
-
-    // Transitive reduction: another WAIT path already orders this producer
-    // before the consumer, so the direct edge keeps only its lifetime
-    // reference.
-    void clear_wait(int32_t index) { set_flags(index, static_cast<PTO2DepFlags>(edge_flags(index) & ~PTO2_DEP_WAIT)); }
 };
 
 static bool append_fanin_or_fail(
@@ -509,115 +504,6 @@ static bool orch_wire_live_fanin_task(PTO2OrchestratorState *orch, PTO2TaskSlotS
 
     orch->wire_fanin_task(slot_state, wfanin);
     return true;
-}
-
-// Depth-1 transitive reduction over the WAIT subgraph (issue #1375). For a
-// candidate edge A->C (WAIT|RETAIN) and a sibling producer B of C (WAIT), if
-// B's own stored fanin contains A on a WAIT edge, the path A->B->C already
-// orders A before C: the direct edge's WAIT is redundant and is cleared,
-// leaving a RETAIN-only edge (A's packed output must still outlive C).
-//
-// Soundness: B is pinned by C's submit claim, so B's payload bytes are stable.
-// Scanned entries are pointer-compared only, never dereferenced, and the
-// A.local < B.local guard (same ring) excludes slot-reuse aliasing: a slot
-// holding the still-pinned A has held A continuously since A's submit, which
-// precedes B's submit, so B's fanin entry for that slot really means A.
-// Manual scopes are excluded by the caller (no provenance, stay conservative).
-//
-// Cost shape: each sibling's fanin is walked at most once (its WAIT producers
-// collected into a stack set), so the pass is O(sum(F_B) + candidates*siblings)
-// rather than O(candidates*siblings*F_B). A sibling whose fanin exceeds the
-// set cap is skipped conservatively.
-// Depth-1 transitive reduction over the WAIT subgraph (issue #1375). For a
-// candidate edge A->C (WAIT|RETAIN) and a sibling producer B of C (WAIT), if
-// B's own stored fanin contains A on a WAIT edge, the path A->B->C already
-// orders A before C: the direct edge's WAIT is redundant and is cleared,
-// leaving a RETAIN-only edge (A's packed output must still outlive C).
-//
-// Soundness: B is pinned by C's submit claim, so B's payload bytes are stable.
-// Scanned entries are pointer-compared only, never dereferenced, and the
-// A.raw < B.raw guard (same ring) excludes slot-reuse aliasing: a slot
-// holding the still-pinned A has held A continuously since A's submit, which
-// precedes B's submit, so B's fanin entry for that slot really means A.
-// Manual scopes are excluded by the caller (no provenance, stay conservative).
-//
-// Cost shape: per-edge (slot, task_id) are fetched once into stack caches
-// (task descriptors live in SM — re-reading them per candidate*sibling pair
-// was the dominant cost), each sibling's fanin is walked at most once, and a
-// sibling is walked only if some same-ring candidate precedes it. Tasks whose
-// fanin degree exceeds the cache cap skip reduction conservatively.
-static void reduce_transitive_waits(PTO2OrchestratorState *orch, PTO2FaninBuilder *fanin_builder) {
-    constexpr int32_t EDGE_CACHE_CAP = 256;
-    constexpr int32_t PRED_SET_CAP = 128;
-    int32_t n = fanin_builder->count;
-    if (n < 2 || n > EDGE_CACHE_CAP) {
-        return;
-    }
-    PTO2TaskSlotState *edge_slots[EDGE_CACHE_CAP];
-    uint64_t edge_raw[EDGE_CACHE_CAP];
-    PTO2DepFlags edge_flags[EDGE_CACHE_CAP];
-    int32_t candidates_left = 0;
-    for (int32_t i = 0; i < n; i++) {
-        edge_slots[i] = fanin_builder->edge_slot(i);
-        edge_raw[i] = edge_slots[i]->task->task_id.raw;
-        edge_flags[i] = fanin_builder->edge_flags(i);
-        candidates_left += edge_flags[i] == PTO2_DEP_WAIT_RETAIN;
-    }
-    if (candidates_left == 0) {
-        return;
-    }
-    PTO2TaskSlotState *b_preds[PRED_SET_CAP];
-    for (int32_t b = 0; b < n && candidates_left > 0; b++) {
-        if ((edge_flags[b] & PTO2_DEP_WAIT) == 0) {
-            continue;
-        }
-        uint64_t b_raw = edge_raw[b];
-        int32_t pred_count = 0;
-        bool overflow = false;
-        // A candidate A can only be B's producer when it shares B's ring and
-        // was submitted earlier; collect B's WAIT producers only then.
-        bool has_earlier_candidate = false;
-        for (int32_t a = 0; a < n; a++) {
-            if (a != b && edge_flags[a] == PTO2_DEP_WAIT_RETAIN && (edge_raw[a] >> 32) == (b_raw >> 32) &&
-                edge_raw[a] < b_raw) {
-                has_earlier_candidate = true;
-                break;
-            }
-        }
-        if (!has_earlier_candidate) {
-            continue;
-        }
-        for_each_fanin_slot_state(*edge_slots[b]->payload, [&](PTO2TaskSlotState *gp, PTO2DepFlags gp_flags) {
-            if ((gp_flags & PTO2_DEP_WAIT) == 0) {
-                return;
-            }
-            if (pred_count < PRED_SET_CAP) {
-                b_preds[pred_count++] = gp;
-            } else {
-                overflow = true;
-            }
-        });
-        if (overflow || pred_count == 0) {
-            continue;
-        }
-        for (int32_t a = 0; a < n; a++) {
-            if (a == b || edge_flags[a] != PTO2_DEP_WAIT_RETAIN || (edge_raw[a] >> 32) != (b_raw >> 32) ||
-                edge_raw[a] >= b_raw) {
-                continue;
-            }
-            for (int32_t i = 0; i < pred_count; i++) {
-                if (b_preds[i] == edge_slots[a]) {
-                    fanin_builder->clear_wait(a);
-                    edge_flags[a] = PTO2_DEP_RETAIN;
-                    candidates_left--;
-#if SIMPLER_DFX
-                    orch->reduced_wait_edges++;
-#endif
-                    break;
-                }
-            }
-        }
-    }
 }
 
 static void scope_tasks_push(PTO2OrchestratorState *orch, PTO2TaskSlotState *task_slot_state);
@@ -1100,14 +986,6 @@ static TaskOutputTensors submit_task_common(
     register_task_outputs(dep_inputs, task_id, orch->tensor_map, orch->in_manual_scope());
 
     CYCLE_COUNT_LAP(g_orch_insert_cycle);
-
-    // Transitive reduction over the WAIT subgraph, after flags are finalized
-    // and before they are copied into the payload. Manual scopes stay
-    // conservative (explicit deps may protect runtime-created outputs without
-    // creator provenance).
-    if (!orch->in_manual_scope()) {
-        reduce_transitive_waits(orch, &fanin_builder);
-    }
 
     // === STEP 5: Batch-write to GM (single cache line burst) ===
     // Deferred from allocation phase to avoid scattered GM writes that get

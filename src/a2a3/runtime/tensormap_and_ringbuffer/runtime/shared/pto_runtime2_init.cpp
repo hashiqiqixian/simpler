@@ -498,7 +498,6 @@ bool PTO2OrchestratorState::reset_for_reuse(
     orch->tasks_submitted = 0;
     orch->buffers_allocated = 0;
     orch->bytes_allocated = 0;
-    orch->reduced_wait_edges = 0;
 #endif
     return true;
 }

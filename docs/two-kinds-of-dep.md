@@ -167,37 +167,24 @@ reaches that state sooner, which is the same state.
 - `all_claimed_fanin_completed` becomes "all WAIT producers completed"
   (RETAIN-only producers are irrelevant to readiness).
 
-### 3.5 Transitive reduction: online, depth-1, at submit
+### 3.5 Transitive reduction (deferred — not in this branch)
 
-Reduction runs once per task, after fanin discovery (flags finalized)
-and before the payload storage write — never on the scheduler, no
-concurrent-mutation hazard. Scope: auto scopes only; manual scopes stay
-conservative per #1375.
+This branch intentionally ships only the attribute split; no WAIT
+deduplication is performed. The follow-up reduction work (tracked
+separately) can build on these flags: run reduction over the WAIT
+subgraph only, downgrade `WAIT|RETAIN -> RETAIN-only` when another
+WAIT path connects the pair, and keep the edge as RETAIN-only while
+lifetime requires it.
 
-For each candidate edge `A -> C` with `WAIT|RETAIN`, for each sibling
-producer `B != A` of C with WAIT set:
-
-1. require `A` and `B` on the same ring and `A.local < B.local`
-   (submit order: A cannot be B's producer otherwise — this also kills
-   slot-reuse aliasing, since slot s held A continuously from A's
-   submit while A stays pinned by C's own claim);
-2. scan B's stored fanin (WAIT-flagged entries only — only WAIT edges
-   carry ordering) for a pointer equal to A's slot_state;
-3. on a hit, the WAIT path `A -> B -> C` exists: clear WAIT on
-   `A -> C`, leaving RETAIN-only.
-
-Soundness: B is pinned by C's claim, so B's payload bytes are stable.
-Entries are compared by pointer, never dereferenced, so a stale entry
-pointing at a reused slot cannot fabricate a path: condition (1)
-requires A to have been submitted before B, and A's slot cannot have
-held a different task at B's submit time while A is still live.
-
-Depth-1 catches the canonical `A -> B -> C` / direct-`A -> C` pattern
-(the issue's example, and the dense creator-fanout shape in paged
-attention style graphs). Deeper chains stay conservative; a full
-bitset-closure pass at scope close is a possible phase 2 (its readiness
-benefit is limited to tasks still pending at scope close, so it is not
-the primary lever).
+A depth-1 online design was prototyped and measured on this branch
+(commit `367fd6e9`, removed in the flags-only cleanup): at submit
+time, for each `WAIT|RETAIN` candidate A->C, scan each WAIT sibling
+B's stored fanin for A (same ring, A.id < B.id, pointer-compare
+only). It fired 1024 edges/op on batch_paged_attention but cost
+~60-90us of orchestrator time there (see section 7), with no
+measurable sched-side win on that graph — so it was pulled from this
+branch. The soundness arguments (claim-pinned payloads, id-order
+anti-aliasing) remain valid for the future implementation.
 
 ### 3.6 Explicit WAIT-only API
 
@@ -213,12 +200,13 @@ dep_gen replay already records edge provenance
 flags derive deterministically; the emit-signature change keeps the
 oracle/annot differential intact. Recording the runtime's reduction
 decisions (which edges were downgraded to RETAIN-only) is a follow-up;
-phase 1 adds a DFX-gated reduction counter for validation.
+the runtime currently records no reduction (deferred, see 3.5).
 
 ## 4. Non-goals / later phases
 
-- depth >= 2 / full transitive closure reduction (bitset closure at
-  scope close)
+- any WAIT deduplication / transitive reduction (deferred per scope
+  decision; the measured depth-1 prototype is documented in 3.5,
+  including the scope-close bitset alternative)
 - a5 port (after a2a3 passes and human confirms; file set mirrors)
 - deps.json schema change for runtime reduction results
 - codegen adoption of `set_execution_dependencies`
@@ -246,8 +234,8 @@ phase 1 adds a DFX-gated reduction counter for validation.
       walk / at wiring for pre-completed producers / in the
       all-completed fast path; `on_task_release` releases RETAIN only;
       early-dispatch candidacy target is `fanin_count - 1`)
-- [x] online depth-1 reduction (`reduce_transitive_waits`, auto scopes
-      only, per-sibling pred-set scan, DFX counter `reduced_wait_edges`)
+- [x] flags-only scope: depth-1 reduction prototyped, measured, and
+      removed again (section 3.5); branch ships attribute split only
 - [x] replay/annot adaptation (oracle emit signature; annot unchanged)
 - [x] verification: sim a2a3 tmr suite 47/47; onboard via task-submit
       9/9 core cases; benchmark 8/8 cases pass
@@ -256,46 +244,26 @@ phase 1 adds a DFX-gated reduction counter for validation.
       stays complete; discuss before landing
 - [ ] a5 port (after human confirmation)
 
-## 7. Open perf question (batch_paged_attention)
+## 7. Perf notes (batch_paged_attention)
 
-Benchmark vs merge-base (same device, ABAB-interleaved, `-n 20`):
-`batch_paged_attention (Case1)` Eff +3.5% / Orch +4.8%; all other
-benchmark cases within noise. The reduction does fire on this graph:
-1024 edges/op downgraded to RETAIN-only (25% of tasks, chained
-creator-fanout pattern) — the sched side just does not get faster
-enough to offset the orch-side scan cost.
+Benchmark vs merge-base (same device, ABAB-interleaved, `-n 20`),
+flags-only build as shipped on this branch: 7/8 benchmark cases within
+noise; `batch_paged_attention (Case1)` Eff +2.1% / Orch +2.9%
+(+~75us orch on ~2.9ms) — the residual cost of the flags machinery
+itself: per-edge tag/seen-index accounting in `append_fanin_or_fail`,
+flag branches in the wire/fast paths, and WAIT-only pin releases.
+`paged_attention_unroll_manual_scope (Case2)` measured +2.7% here but
+drifts ±3% across sessions; treated as noise.
 
-Line-level decomposition of the Orch delta (+~140us on ~2.9ms, from
-`SIMPLER_ORCH_PROFILING` laps + temporary sub-phase counters). All
-values are HEAD-minus-base deltas; line numbers refer to
-`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/`:
-
-- **+~28us** — param_copy, reduce cache fill
-  `pto_orchestrator.cpp:560-566` (called from `:1109`): per-edge
-  `edge_slot()`/`edge_flags()` + `edge_slots[i]->task->task_id.raw`
-  (SM descriptor read) filling the stack caches.
-- **+~20us** — param_copy, reduce pred-set walk
-  `pto_orchestrator.cpp:590-599`: 1024 sibling-fanin walks via
-  `for_each_fanin_slot_state(*edge_slots[b]->payload, ...)` (1 entry
-  each).
-- **+~90 -> ~60us** — param_copy, reduce scan loops
-  `pto_orchestrator.cpp:579-588` (has_earlier) and `:603-617`
-  (membership): O(n·candidates) register scans; flags stack-cached at
-  `:557-566` (139 -> 111us incl. walk).
-- **+~15-40us** — lookup+dep, `append_fanin_or_fail`:
-  `seen_index` uint64 RMW `pto_orchestrator.cpp:262-269`, tagged
-  store + `wait_count +=` `:386-388` (inline) and `:405-408` (spill),
-  `merge_flags` on dedup hit `:378`.
-- **+~25us** — fanin+ready: `all_claimed_*` flag checks
-  `pto_orchestrator.cpp:412-433`, wire flag branch + WAIT-only
-  completed-producer release `:469-477`, all-completed fast-path
-  WAIT-only release walk `:1208-1212`.
-- **+0 (was +100us, fixed)** — alloc: `PTO2TaggedSlotPtr`
-  `pto_runtime2_types.h:211,214` — per-submit 512B array zero-init,
-  removed via trivial default ctor.
-
-Options (undecided): keep as-is, cap the reduction attempt (fanin
-degree / per-sibling walk budget), gate it behind an opt-in flag, or
-defer reduction to a scope-close bitset pass that amortizes the walks.
-Investigation artifacts: `tmp/perf_investigation_20260719/`
-(device-log profiling blocks, back-to-back benchmark captures).
+Historical decomposition (reduction-inclusive builds, commit
+`367fd6e9` era, for the follow-up reduction work): the depth-1
+reduction added ~60-90us orch on this graph — cache fill ~28us
+(`reduce_transitive_waits` stack caches), sibling pred-set walks
+~20us (1024/op), scan loops ~90 -> ~60us (O(n·candidates); stack
+flag caches helped 139 -> 111us), while firing 1024 edge downgrades
+per op with no measurable sched-side win. A separate ~+100us bug
+(per-submit zero-init of the builder's 64-entry tagged array) was
+found and fixed via trivial default construction of
+`PTO2TaggedSlotPtr`. Investigation artifacts:
+`tmp/perf_investigation_20260719/` (device-log profiling blocks,
+back-to-back benchmark captures).
