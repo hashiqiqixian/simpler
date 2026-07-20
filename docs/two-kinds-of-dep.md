@@ -268,14 +268,21 @@ enough to offset the orch-side scan cost.
 Line-level decomposition of the Orch delta (+~140us on ~2.9ms,
 from `SIMPLER_ORCH_PROFILING` laps + temporary sub-phase counters):
 
-| lap / site | delta | what |
-| --- | --: | --- |
-| param_copy: cache fill | ~28us | reduce cache loop: per-edge `edge_slot()`/`edge_flags()` + `task->task_id.raw` (SM descriptor read) |
-| param_copy: pred walk | ~20us | reduce pred-set walk: 1024 sibling-fanin walks (1 entry each) |
-| param_copy: scan loops | ~90->60us | reduce has_earlier + membership loops; flags now stack-cached (139->111us incl. walk) |
-| lookup+dep | ~15-40us | `append_fanin_or_fail`: seen_index uint64 RMW, tagged store + `wait_count`, `merge_flags` on dedup |
-| fanin+ready | ~25us | STEP 6 + `wire_fanin_task`: flag branches, WAIT-only pin releases (wire-completed + fast path) |
-| alloc | ~0 (fixed) | `PTO2TaggedSlotPtr`: was +100us per-submit 512B zero-init, removed via trivial default ctor |
+- param_copy, reduce cache fill loop (~28us): per-edge
+  `edge_slot()`/`edge_flags()` + `task->task_id.raw` (SM descriptor
+  read).
+- param_copy, reduce pred-set walk (~20us): 1024 sibling-fanin walks
+  (1 entry each).
+- param_copy, reduce has_earlier + membership scan loops
+  (~90 -> ~60us): flags now stack-cached (139 -> 111us incl. walk).
+- lookup+dep (~15-40us), `append_fanin_or_fail`: seen_index uint64
+  RMW, tagged store + `wait_count` increments, `merge_flags` on dedup
+  hits.
+- fanin+ready (~25us), STEP 6 + `wire_fanin_task`: per-edge flag
+  branches, WAIT-only pin releases (completed producers in wire + the
+  all-completed fast path).
+- alloc (~0, fixed): `PTO2TaggedSlotPtr` — was +100us per-submit 512B
+  array zero-init, removed via trivial default ctor.
 
 Options (undecided): keep as-is, cap the reduction attempt (fanin
 degree / per-sibling walk budget), gate it behind an opt-in flag, or
