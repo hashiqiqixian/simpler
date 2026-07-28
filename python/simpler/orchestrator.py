@@ -485,7 +485,7 @@ class Orchestrator:
             return int(self._o.malloc(wid, sz))
         with self._worker._child_prov_lock:
             ptr = int(self._o.malloc(wid, sz))
-            self._worker._child_prov_record_malloc(wid, ptr)
+            self._worker._child_prov_record_malloc(wid, ptr, sz)
             return ptr
 
     def free(self, worker_id: int, ptr: int) -> None:
@@ -515,6 +515,32 @@ class Orchestrator:
         with self._worker._child_prov_lock:
             self._worker._child_prov_require_live(wid, d, api="copy_to")
             self._o.copy_to(wid, d, int(src), int(size))
+
+    def copy_to_offset(
+        self,
+        worker_id: int,
+        dst_base: int,
+        dst_offset: int,
+        src: int,
+        size: int,
+    ) -> None:
+        """Copy host bytes into a checked range of a malloc-owned device buffer."""
+        wid, base = int(worker_id), int(dst_base)
+        offset, nbytes = int(dst_offset), int(size)
+        if self._worker is None:
+            if offset < 0 or nbytes < 0:
+                raise ValueError("copy_to_offset offset and size must be non-negative")
+            self._o.copy_to(wid, base + offset, int(src), nbytes)
+            return
+        with self._worker._child_prov_lock:
+            self._worker._child_prov_require_malloc_range(
+                wid,
+                base,
+                offset,
+                nbytes,
+                api="copy_to_offset",
+            )
+            self._o.copy_to(wid, base + offset, int(src), nbytes)
 
     def copy_from(self, worker_id: int, dst: int, src: int, size: int) -> None:
         """Copy *size* bytes from worker *src* to host *dst*."""

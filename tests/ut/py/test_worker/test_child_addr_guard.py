@@ -42,7 +42,7 @@ def _child_args(ptr: int, *, n: int = 16) -> TaskArgs:
 
 def _record_malloc(w: Worker, worker_id: int, ptr: int) -> None:
     with w._child_prov_lock:
-        w._child_prov_record_malloc(worker_id, ptr)
+        w._child_prov_record_malloc(worker_id, ptr, 64)
 
 
 # ----------------------------------------------------------------------------
@@ -54,7 +54,7 @@ class TestProvenanceTable:
     def test_malloc_base_is_live_then_freed(self):
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_malloc(0, 0x1000)
+            w._child_prov_record_malloc(0, 0x1000, 64)
             w._child_prov_require_live(0, 0x1000, api="copy_to")  # no raise
             w._child_prov_require_malloc_base(0, 0x1000, api="free")  # no raise
             w._child_prov_clear_malloc(0, 0x1000)
@@ -69,7 +69,7 @@ class TestProvenanceTable:
     def test_double_free_stale_before_reuse_rejected(self):
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_malloc(0, 0x1000)
+            w._child_prov_record_malloc(0, 0x1000, 64)
             w._child_prov_clear_malloc(0, 0x1000)
             with pytest.raises(ValueError, match="already-freed/stale"):
                 w._child_prov_require_malloc_base(0, 0x1000, api="free")
@@ -77,7 +77,7 @@ class TestProvenanceTable:
     def test_interior_pointer_is_not_a_live_entry(self):
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_malloc(0, 0x1000)
+            w._child_prov_record_malloc(0, 0x1000, 64)
             # A pointer physically inside the allocation has no exact entry.
             with pytest.raises(ValueError, match="interior"):
                 w._child_prov_require_live(0, 0x1008, api="copy_to")
@@ -87,8 +87,8 @@ class TestProvenanceTable:
         # chips' identical numeric addresses independent.
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_malloc(0, 0x4000)
-            w._child_prov_record_malloc(1, 0x4000)
+            w._child_prov_record_malloc(0, 0x4000, 64)
+            w._child_prov_record_malloc(1, 0x4000, 64)
             w._child_prov_clear_malloc(0, 0x4000)
             with pytest.raises(ValueError, match="not a live allocation"):
                 w._child_prov_require_live(0, 0x4000, api="copy_to")
@@ -113,7 +113,7 @@ class TestProvenanceTable:
         # the domain removes it.
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_malloc(0, 0x9000)
+            w._child_prov_record_malloc(0, 0x9000, 64)
             w._child_prov_record_domain(0, 0x9000, allocation_id=3)
             w._child_prov_clear_malloc(0, 0x9000)
             w._child_prov_require_live(0, 0x9000, api="copy_to")  # still live via domain
@@ -144,7 +144,7 @@ class TestProvenanceTable:
             w._child_prov_record_domain(0, 0x5000, allocation_id=1)
             w._child_prov_drop_domain(1)
             assert (0, 0x5000) not in w._child_alloc_prov
-            w._child_prov_record_malloc(0, 0x6000)
+            w._child_prov_record_malloc(0, 0x6000, 64)
             w._child_prov_clear_malloc(0, 0x6000)
             assert (0, 0x6000) not in w._child_alloc_prov
 
@@ -155,9 +155,9 @@ class TestProvenanceTable:
         # handles; this guard only catches stale-BEFORE-reuse.
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_malloc(0, 0x1000)
+            w._child_prov_record_malloc(0, 0x1000, 64)
             w._child_prov_clear_malloc(0, 0x1000)
-            w._child_prov_record_malloc(0, 0x1000)  # device handed back the same VA
+            w._child_prov_record_malloc(0, 0x1000, 64)  # device handed back the same VA
             w._child_prov_require_live(0, 0x1000, api="copy_to")  # NOT rejected — by design
 
 
@@ -219,6 +219,32 @@ class TestOrchestratorMemoryOps:
         o.malloc(0, 64)
         o.copy_to(0, 0x2000, 0xABCD, 64)
         fake.copy_to.assert_called_once()
+
+    def test_copy_to_offset_checks_malloc_range(self):
+        w = _l3()
+        fake = MagicMock()
+        fake.malloc.return_value = 0x2000
+        o = Orchestrator(fake, w)
+        o.malloc(0, 64)
+
+        o.copy_to_offset(0, 0x2000, 16, 0xABCD, 32)
+        fake.copy_to.assert_called_once_with(0, 0x2010, 0xABCD, 32)
+
+        fake.copy_to.reset_mock()
+        with pytest.raises(ValueError, match="outside the 64-byte allocation"):
+            o.copy_to_offset(0, 0x2000, 48, 0xABCD, 32)
+        fake.copy_to.assert_not_called()
+
+    def test_copy_to_offset_rejects_wrong_worker(self):
+        w = _l3()
+        fake = MagicMock()
+        fake.malloc.return_value = 0x2000
+        o = Orchestrator(fake, w)
+        o.malloc(1, 64)
+
+        with pytest.raises(ValueError, match="not a live malloc base"):
+            o.copy_to_offset(0, 0x2000, 0, 0xABCD, 16)
+        fake.copy_to.assert_not_called()
 
     def test_copy_from_requires_live_device_src(self):
         w = _l3()
@@ -412,6 +438,18 @@ class TestL2WorkerPath:
         w.malloc(64)
         w.copy_to(0x2000, 0xABCD, 64)
         chip.copy_to.assert_called_once()
+
+    def test_l2_copy_to_offset_checks_malloc_range(self):
+        w, chip = self._l2()
+        w.malloc(64)
+
+        w.copy_to_offset(0x2000, 8, 0xABCD, 16)
+        chip.copy_to.assert_called_once_with(0x2008, 0xABCD, 16)
+
+        chip.copy_to.reset_mock()
+        with pytest.raises(ValueError, match="outside the 64-byte allocation"):
+            w.copy_to_offset(0x2000, -1, 0xABCD, 16)
+        chip.copy_to.assert_not_called()
 
 
 # ----------------------------------------------------------------------------

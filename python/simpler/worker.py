@@ -447,10 +447,11 @@ class _ChildProvEntry:
     that merely lands inside a live allocation has no entry and is rejected.
     """
 
-    __slots__ = ("malloc_owned", "domain_allocation_ids")
+    __slots__ = ("malloc_owned", "malloc_nbytes", "domain_allocation_ids")
 
     def __init__(self) -> None:
         self.malloc_owned: bool = False
+        self.malloc_nbytes: int = 0
         self.domain_allocation_ids: set[int] = set()
 
     def is_live(self) -> bool:
@@ -5341,7 +5342,7 @@ class Worker:
     # successful native alloc; revoke before the native free.
     # ------------------------------------------------------------------
 
-    def _child_prov_record_malloc(self, worker_id: int, ptr: int) -> None:
+    def _child_prov_record_malloc(self, worker_id: int, ptr: int, nbytes: int) -> None:
         """Mark ``(worker_id, ptr)`` as a live malloc base (after a successful malloc)."""
         entry = self._child_alloc_prov.get((worker_id, ptr))
         if entry is None:
@@ -5349,9 +5350,11 @@ class Worker:
             # a role-less (dead) entry even if an async unwind lands here.
             entry = _ChildProvEntry()
             entry.malloc_owned = True
+            entry.malloc_nbytes = nbytes
             self._child_alloc_prov[(worker_id, ptr)] = entry
         else:
             entry.malloc_owned = True
+            entry.malloc_nbytes = nbytes
 
     def _child_prov_require_malloc_base(self, worker_id: int, ptr: int, *, api: str) -> None:
         """Require ``(worker_id, ptr)`` to be an exact live malloc base (freeable).
@@ -5368,6 +5371,24 @@ class Worker:
                 f"CommDomain buffer that must be released via release_domain)"
             )
 
+    def _child_prov_require_malloc_range(
+        self,
+        worker_id: int,
+        ptr: int,
+        offset: int,
+        size: int,
+        *,
+        api: str,
+    ) -> None:
+        """Require a byte range to fit within an exact live malloc allocation."""
+        self._child_prov_require_malloc_base(worker_id, ptr, api=api)
+        entry = self._child_alloc_prov[(worker_id, ptr)]
+        if offset < 0 or size < 0 or offset + size > entry.malloc_nbytes:
+            raise ValueError(
+                f"Worker.{api}: byte range [{offset}, {offset + size}) is outside "
+                f"the {entry.malloc_nbytes}-byte allocation at 0x{ptr:x} on worker {worker_id}"
+            )
+
     def _child_prov_clear_malloc(self, worker_id: int, ptr: int) -> None:
         """Revoke the malloc role of ``(worker_id, ptr)`` — called BEFORE the native
         free (safety-first), so an interrupted free never leaves the address live."""
@@ -5375,6 +5396,7 @@ class Worker:
         entry = self._child_alloc_prov.get(key)
         if entry is None:
             return
+        entry.malloc_nbytes = 0
         if entry.domain_allocation_ids:
             entry.malloc_owned = False  # still live via a domain — keep the entry
         else:
@@ -5474,7 +5496,7 @@ class Worker:
                 # provenance is keyed on the canonical worker 0.
                 with self._child_prov_lock:
                     ptr = self._chip_worker.malloc(size)
-                    self._child_prov_record_malloc(0, int(ptr))
+                    self._child_prov_record_malloc(0, int(ptr), int(size))
                     return ptr
             self._check_chip_worker_id(worker_id)
             assert self._orch is not None
@@ -5509,6 +5531,33 @@ class Worker:
             self._check_chip_worker_id(worker_id)
             assert self._orch is not None
             self._orch.copy_to(worker_id, dst, src, size)
+
+    def copy_to_offset(
+        self,
+        dst_base: int,
+        dst_offset: int,
+        src: int,
+        size: int,
+        worker_id: int = 0,
+    ) -> None:
+        """Copy host bytes into a checked range of a malloc-owned device buffer."""
+        with self._operation_lease("copy_to_offset"):
+            if self.level == 2:
+                assert self._chip_worker is not None
+                with self._child_prov_lock:
+                    base, offset, nbytes = int(dst_base), int(dst_offset), int(size)
+                    self._child_prov_require_malloc_range(
+                        0,
+                        base,
+                        offset,
+                        nbytes,
+                        api="copy_to_offset",
+                    )
+                    self._chip_worker.copy_to(base + offset, src, nbytes)
+                return
+            self._check_chip_worker_id(worker_id)
+            assert self._orch is not None
+            self._orch.copy_to_offset(worker_id, dst_base, dst_offset, src, size)
 
     def copy_from(self, dst: int, src: int, size: int, worker_id: int = 0) -> None:
         """Copy *size* bytes from chip worker *src* to host *dst*."""
