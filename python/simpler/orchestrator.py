@@ -524,7 +524,7 @@ class Orchestrator:
         src: int,
         size: int,
     ) -> None:
-        """Copy host bytes into a checked range of a malloc-owned device buffer."""
+        """Copy host bytes into a checked range of a live device allocation."""
         wid, base = int(worker_id), int(dst_base)
         offset, nbytes = int(dst_offset), int(size)
         if self._worker is None:
@@ -533,7 +533,7 @@ class Orchestrator:
             self._o.copy_to(wid, base + offset, int(src), nbytes)
             return
         with self._worker._child_prov_lock:
-            self._worker._child_prov_require_malloc_range(
+            self._worker._child_prov_require_copy_range(
                 wid,
                 base,
                 offset,

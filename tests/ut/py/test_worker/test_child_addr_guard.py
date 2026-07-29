@@ -97,7 +97,7 @@ class TestProvenanceTable:
     def test_domain_pointer_is_not_freeable_but_is_dispatchable(self):
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_domain(0, 0x8000, allocation_id=7)
+            w._child_prov_record_domain(0, 0x8000, allocation_id=7, nbytes=128)
             # usable for copy / dispatch
             w._child_prov_require_live(0, 0x8000, api="copy_to")
             # but not free-able — domains are revoked by release, not free()
@@ -114,7 +114,7 @@ class TestProvenanceTable:
         w = _l3()
         with w._child_prov_lock:
             w._child_prov_record_malloc(0, 0x9000, 64)
-            w._child_prov_record_domain(0, 0x9000, allocation_id=3)
+            w._child_prov_record_domain(0, 0x9000, allocation_id=3, nbytes=128)
             w._child_prov_clear_malloc(0, 0x9000)
             w._child_prov_require_live(0, 0x9000, api="copy_to")  # still live via domain
             w._child_prov_drop_domain(3)
@@ -141,7 +141,7 @@ class TestProvenanceTable:
         # live one without the fail-closed guard).
         w = _l3()
         with w._child_prov_lock:
-            w._child_prov_record_domain(0, 0x5000, allocation_id=1)
+            w._child_prov_record_domain(0, 0x5000, allocation_id=1, nbytes=128)
             w._child_prov_drop_domain(1)
             assert (0, 0x5000) not in w._child_alloc_prov
             w._child_prov_record_malloc(0, 0x6000, 64)
@@ -242,8 +242,29 @@ class TestOrchestratorMemoryOps:
         o = Orchestrator(fake, w)
         o.malloc(1, 64)
 
-        with pytest.raises(ValueError, match="not a live malloc base"):
+        with pytest.raises(ValueError, match="not a live allocation base"):
             o.copy_to_offset(0, 0x2000, 0, 0xABCD, 16)
+        fake.copy_to.assert_not_called()
+
+    def test_copy_to_offset_checks_domain_range_and_release(self):
+        w = _l3()
+        fake = MagicMock()
+        o = Orchestrator(fake, w)
+        with w._child_prov_lock:
+            w._child_prov_record_domain(0, 0x5000, allocation_id=42, nbytes=96)
+
+        o.copy_to_offset(0, 0x5000, 64, 0xABCD, 32)
+        fake.copy_to.assert_called_once_with(0, 0x5040, 0xABCD, 32)
+
+        fake.copy_to.reset_mock()
+        with pytest.raises(ValueError, match="outside the 96-byte allocation"):
+            o.copy_to_offset(0, 0x5000, 65, 0xABCD, 32)
+        fake.copy_to.assert_not_called()
+
+        with w._child_prov_lock:
+            w._child_prov_drop_domain(42)
+        with pytest.raises(ValueError, match="not a live allocation base"):
+            o.copy_to_offset(0, 0x5000, 0, 0xABCD, 16)
         fake.copy_to.assert_not_called()
 
     def test_copy_from_requires_live_device_src(self):
@@ -383,7 +404,7 @@ class TestSubmitDispatchGuard:
         w = _l3()
         w._chip_shms = [object(), object()]
         with w._child_prov_lock:
-            w._child_prov_record_domain(0, 0x5000, allocation_id=42)
+            w._child_prov_record_domain(0, 0x5000, allocation_id=42, nbytes=128)
         fake = MagicMock()
         o = Orchestrator(fake, w)
         o.submit_next_level(object(), _child_args(0x5000), None, worker=0)
@@ -564,8 +585,8 @@ class TestDomainReleaseOrdering:
         w = _l3()
         w._worker = MagicMock()  # non-None so _release_domain_now proceeds
         with w._child_prov_lock:
-            w._child_prov_record_domain(0, 0x5000, allocation_id=9)
-            w._child_prov_record_domain(1, 0x6000, allocation_id=9)
+            w._child_prov_record_domain(0, 0x5000, allocation_id=9, nbytes=128)
+            w._child_prov_record_domain(1, 0x6000, allocation_id=9, nbytes=128)
         handle = SimpleNamespace(name="d", workers=(0, 1), allocation_id=9)
         return w, handle
 

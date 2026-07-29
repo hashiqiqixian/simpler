@@ -441,25 +441,25 @@ class _ChildProvEntry:
     Typed rather than a bare presence bit because the same ``(worker_id, ptr)``
     can carry more than one role at once: a ``malloc`` base and a CommDomain
     window / carved buffer pointer can legally alias the same device address.
-    The key is live while ``malloc_owned or domain_allocation_ids``; only an
+    The key is live while ``malloc_owned or domain_allocation_nbytes``; only an
     exact ``malloc`` base is ``free``-able, while a domain pointer is revoked by
     its domain's release. Interior pointers are never recorded, so a pointer
     that merely lands inside a live allocation has no entry and is rejected.
     """
 
-    __slots__ = ("malloc_owned", "malloc_nbytes", "domain_allocation_ids")
+    __slots__ = ("malloc_owned", "malloc_nbytes", "domain_allocation_nbytes")
 
     def __init__(self) -> None:
         self.malloc_owned: bool = False
         self.malloc_nbytes: int = 0
-        self.domain_allocation_ids: set[int] = set()
+        self.domain_allocation_nbytes: dict[int, int] = {}
 
     def is_live(self) -> bool:
         """True iff this entry still carries a role. A role-less entry is dead —
         live checks are fail-closed on this, never on key presence alone, so an
         entry momentarily left empty (e.g. an interrupted revoke) never
         re-authorizes a freed pointer."""
-        return self.malloc_owned or bool(self.domain_allocation_ids)
+        return self.malloc_owned or bool(self.domain_allocation_nbytes)
 
 
 @dataclass
@@ -5155,10 +5155,21 @@ class Worker:
         # _release_domain_now just before the backend free (a commit barrier),
         # not by the deferred marker — so the deferred window stays dispatchable.
         with self._child_prov_lock:
+            buffer_nbytes = {buffer.name: int(buffer.nbytes) for buffer in buffers}
             for chip_idx, ctx in contexts.items():
-                self._child_prov_record_domain(chip_idx, int(ctx.local_window_base), allocation_id)
-                for buf_ptr in ctx.buffer_ptrs.values():
-                    self._child_prov_record_domain(chip_idx, int(buf_ptr), allocation_id)
+                self._child_prov_record_domain(
+                    chip_idx,
+                    int(ctx.local_window_base),
+                    allocation_id,
+                    int(ctx.actual_window_size),
+                )
+                for buffer_name, buf_ptr in ctx.buffer_ptrs.items():
+                    self._child_prov_record_domain(
+                        chip_idx,
+                        int(buf_ptr),
+                        allocation_id,
+                        buffer_nbytes[buffer_name],
+                    )
         return handle
 
     def _release_domain_handle(self, handle: CommDomainHandle) -> None:
@@ -5371,7 +5382,7 @@ class Worker:
                 f"CommDomain buffer that must be released via release_domain)"
             )
 
-    def _child_prov_require_malloc_range(
+    def _child_prov_require_copy_range(
         self,
         worker_id: int,
         ptr: int,
@@ -5380,13 +5391,21 @@ class Worker:
         *,
         api: str,
     ) -> None:
-        """Require a byte range to fit within an exact live malloc allocation."""
-        self._child_prov_require_malloc_base(worker_id, ptr, api=api)
-        entry = self._child_alloc_prov[(worker_id, ptr)]
-        if offset < 0 or size < 0 or offset + size > entry.malloc_nbytes:
+        """Require a byte range to fit a live malloc or CommDomain base."""
+        entry = self._child_alloc_prov.get((worker_id, ptr))
+        if entry is None or not entry.is_live():
+            raise ValueError(
+                f"Worker.{api}: device pointer 0x{ptr:x} is not a live allocation base on worker "
+                f"{worker_id} (wrong worker, freed/stale, or an interior pointer)"
+            )
+        bounds = list(entry.domain_allocation_nbytes.values())
+        if entry.malloc_owned:
+            bounds.append(entry.malloc_nbytes)
+        max_nbytes = max(bounds)
+        if offset < 0 or size < 0 or offset + size > max_nbytes:
             raise ValueError(
                 f"Worker.{api}: byte range [{offset}, {offset + size}) is outside "
-                f"the {entry.malloc_nbytes}-byte allocation at 0x{ptr:x} on worker {worker_id}"
+                f"the {max_nbytes}-byte allocation at 0x{ptr:x} on worker {worker_id}"
             )
 
     def _child_prov_clear_malloc(self, worker_id: int, ptr: int) -> None:
@@ -5397,7 +5416,7 @@ class Worker:
         if entry is None:
             return
         entry.malloc_nbytes = 0
-        if entry.domain_allocation_ids:
+        if entry.domain_allocation_nbytes:
             entry.malloc_owned = False  # still live via a domain — keep the entry
         else:
             del self._child_alloc_prov[key]  # last role — delete directly, no empty state
@@ -5411,23 +5430,34 @@ class Worker:
                 f"{worker_id} (wrong worker, freed/stale, or an interior pointer)"
             )
 
-    def _child_prov_record_domain(self, worker_id: int, ptr: int, allocation_id: int) -> None:
-        """Record a CommDomain window / buffer pointer at exact ``(worker_id, ptr)``."""
+    def _child_prov_record_domain(
+        self,
+        worker_id: int,
+        ptr: int,
+        allocation_id: int,
+        nbytes: int,
+    ) -> None:
+        """Record a bounded CommDomain window / buffer at exact ``(worker_id, ptr)``."""
+        if nbytes < 0:
+            raise ValueError("CommDomain provenance size must be non-negative")
         entry = self._child_alloc_prov.get((worker_id, ptr))
         if entry is None:
             entry = _ChildProvEntry()
             self._child_alloc_prov[(worker_id, ptr)] = entry
-        entry.domain_allocation_ids.add(allocation_id)
+        entry.domain_allocation_nbytes[allocation_id] = max(
+            nbytes,
+            entry.domain_allocation_nbytes.get(allocation_id, 0),
+        )
 
     def _child_prov_drop_domain(self, allocation_id: int) -> None:
         """Drop every pointer recorded by a CommDomain allocation (at the start of
         its physical release, before the backend free — see _release_domain_now)."""
         for key in list(self._child_alloc_prov):
             entry = self._child_alloc_prov[key]
-            if allocation_id not in entry.domain_allocation_ids:
+            if allocation_id not in entry.domain_allocation_nbytes:
                 continue
-            if entry.malloc_owned or len(entry.domain_allocation_ids) > 1:
-                entry.domain_allocation_ids.discard(allocation_id)  # other roles remain
+            if entry.malloc_owned or len(entry.domain_allocation_nbytes) > 1:
+                del entry.domain_allocation_nbytes[allocation_id]  # other roles remain
             else:
                 del self._child_alloc_prov[key]  # last role — delete directly, no empty state
 
@@ -5540,13 +5570,13 @@ class Worker:
         size: int,
         worker_id: int = 0,
     ) -> None:
-        """Copy host bytes into a checked range of a malloc-owned device buffer."""
+        """Copy host bytes into a checked range of a live device allocation."""
         with self._operation_lease("copy_to_offset"):
             if self.level == 2:
                 assert self._chip_worker is not None
                 with self._child_prov_lock:
                     base, offset, nbytes = int(dst_base), int(dst_offset), int(size)
-                    self._child_prov_require_malloc_range(
+                    self._child_prov_require_copy_range(
                         0,
                         base,
                         offset,
