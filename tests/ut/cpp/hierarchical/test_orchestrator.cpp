@@ -12,6 +12,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 
 #include "call_config.h"
 #include "ring.h"
@@ -470,6 +472,43 @@ TEST_F(OrchestratorFixture, EmptyRunCompletesWhenSubmissionCloses) {
     EXPECT_TRUE(orch.run_done(run_id));
     EXPECT_FALSE(orch.run_failed(run_id));
     EXPECT_NO_THROW(orch.wait_run(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, DrainKeepsBuildingRunOpenForLaterSubmissions) {
+    EXPECT_NO_THROW(orch.drain());
+
+    auto result = orch.submit_next_level(C(79), single_tensor_args(0x7900, TensorArgType::OUTPUT), cfg, 0);
+    auto drained = std::async(std::launch::async, [this] {
+        orch.drain();
+    });
+    EXPECT_EQ(drained.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+
+    S(result.task_slot).state.store(TaskState::COMPLETED, std::memory_order_release);
+    EXPECT_TRUE(orch.on_consumed(result.task_slot));
+    EXPECT_EQ(drained.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_NO_THROW(drained.get());
+
+    // drain() is a request boundary, not a run close: another request may
+    // submit work to the same persistent run.
+    auto next = orch.submit_next_level(C(80), single_tensor_args(0x8000, TensorArgType::OUTPUT), cfg, 0);
+    S(next.task_slot).state.store(TaskState::COMPLETED, std::memory_order_release);
+    EXPECT_TRUE(orch.on_consumed(next.task_slot));
+    EXPECT_NO_THROW(orch.drain());
+    orch.close_run_submission(run_id);
+    EXPECT_NO_THROW(orch.wait_run(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, DrainPropagatesCurrentRunError) {
+    auto result = orch.submit_next_level(C(81), single_tensor_args(0x8100, TensorArgType::OUTPUT), cfg, 0);
+    orch.report_task_error(result.task_slot, "persistent request failed");
+    S(result.task_slot).state.store(TaskState::FAILED, std::memory_order_release);
+    EXPECT_TRUE(orch.on_consumed(result.task_slot));
+
+    EXPECT_THROW(orch.drain(), std::runtime_error);
+    orch.close_run_submission(run_id);
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
     orch.release_run(run_id);
 }
 

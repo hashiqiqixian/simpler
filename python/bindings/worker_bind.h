@@ -351,6 +351,10 @@ inline void bind_worker(nb::module_ &m) {
         .def("_scope_begin", &Orchestrator::scope_begin)
         .def("_scope_end", &Orchestrator::scope_end)
         .def("_begin_run", &Orchestrator::begin_run)
+        .def(
+            "_drain", &Orchestrator::drain, nb::call_guard<nb::gil_scoped_release>(),
+            "Wait for tasks submitted so far in the current building run."
+        )
         .def("_close_run_submission", &Orchestrator::close_run_submission, nb::arg("run_id"))
         .def(
             "_fail_run_submission",

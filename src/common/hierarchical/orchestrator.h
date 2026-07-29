@@ -118,6 +118,9 @@ public:
 
     // Only the calling orchestration thread builds a run at a time.
     RunId begin_run();
+    // Wait until every task submitted so far in the current building run is
+    // consumed, while keeping that run open for subsequent submissions.
+    void drain();
     void close_run_submission(RunId run_id);
     void fail_run_submission(RunId run_id, std::exception_ptr error = nullptr);
     void wait_run(RunId run_id);

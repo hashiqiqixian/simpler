@@ -583,6 +583,9 @@ class Orchestrator:
     def _begin_run(self) -> int:
         return int(self._o._begin_run())
 
+    def _drain(self) -> None:
+        self._o._drain()
+
     def _close_run_submission(self, run_id: int) -> None:
         self._o._close_run_submission(run_id)
 

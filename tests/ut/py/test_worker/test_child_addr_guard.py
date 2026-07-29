@@ -264,6 +264,14 @@ class TestOrchestratorMemoryOps:
         assert o.malloc(0, 64) == 0x1000
         o.free(0, 0x1000)  # no raise, no table
 
+    def test_internal_drain_delegates_to_native_orchestrator(self):
+        fake = MagicMock()
+        o = Orchestrator(fake, None)
+
+        o._drain()
+
+        fake._drain.assert_called_once_with()
+
 
 # ----------------------------------------------------------------------------
 # submit_next_level / group dispatch guard

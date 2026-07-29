@@ -69,6 +69,19 @@ RunId Orchestrator::begin_run() {
     return run_id;
 }
 
+void Orchestrator::drain() {
+    auto run = current_building_run();
+    std::exception_ptr error;
+    {
+        std::unique_lock<std::mutex> lk(run->completion_mu);
+        run->completion_cv.wait(lk, [&run] {
+            return run->active_tasks.load(std::memory_order_acquire) == 0;
+        });
+        error = run->first_error;
+    }
+    if (error) std::rethrow_exception(error);
+}
+
 void Orchestrator::finish_run_if_ready(const std::shared_ptr<RunState> &run) {
     bool notify = false;
     {
@@ -210,7 +223,13 @@ void Orchestrator::decrement_run_tasks(RunId run_id) {
         run->active_tasks.store(0, std::memory_order_release);
         record_run_error(run, std::make_exception_ptr(std::logic_error("Orchestrator: run task count underflow")));
     }
-    if (remaining <= 0) finish_run_if_ready(run);
+    if (remaining <= 0) {
+        finish_run_if_ready(run);
+        // A building run is intentionally non-terminal, but request-boundary
+        // drain() still needs to observe that every task submitted so far has
+        // been consumed.
+        run->completion_cv.notify_all();
+    }
 }
 
 void Orchestrator::record_run_error(const std::shared_ptr<RunState> &run, std::exception_ptr error) {
